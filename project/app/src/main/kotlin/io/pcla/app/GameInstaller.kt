@@ -2,6 +2,8 @@ package io.pcla.app
 
 import android.content.Context
 import io.pcla.core.asset.AssetIndex
+import io.pcla.core.auth.Account
+import io.pcla.core.auth.LaunchAuth
 import io.pcla.core.game.GamePlan
 import io.pcla.core.game.NativeExtractor
 import io.pcla.core.game.RemoteFile
@@ -11,6 +13,7 @@ import io.pcla.core.launch.ClasspathBuilder
 import io.pcla.core.launch.JavaPolicy
 import io.pcla.core.launch.LaunchCommand
 import io.pcla.core.launch.LaunchPlan
+import io.pcla.core.launch.Preflight
 import io.pcla.core.launch.VersionMeta
 import io.pcla.core.version.VersionManifest
 import kotlinx.coroutines.Dispatchers
@@ -21,6 +24,7 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
@@ -63,14 +67,37 @@ object GameInstaller {
         .replace("https://launcher.mojang.com", BMCL)
         .replace("https://resources.download.minecraft.net", "$BMCL/assets")
 
+    /**
+     * 同一份文件的候选地址：先镜像、再官方源。
+     * 只认第一镜像时，镜像抽风 / 某个文件镜像没有，整次安装就会报「下载失败」。
+     */
+    fun mirrors(url: String): List<String> {
+        val m = mirrored(url)
+        return if (m == url) listOf(url) else listOf(m, url)
+    }
+
     suspend fun install(
         context: Context,
         versionId: String,
         heapMb: Int,
         onProgress: (Progress) -> Unit,
     ): Installed = withContext(Dispatchers.IO) {
-        val root = File(context.filesDir, "game").apply { mkdirs() }
+        // 优先使用外部存储（Android/data），失败时降级到私有目录作为备份
+        val root = try {
+            val externalDir = context.getExternalFilesDir("game")
+            if (externalDir != null && externalDir.exists()) {
+                externalDir
+            } else {
+                // 降级：使用私有目录作为备份
+                File(context.filesDir, "game").apply { mkdirs() }
+            }
+        } catch (e: Exception) {
+            // 权限异常时降级到私有目录
+            File(context.filesDir, "game").apply { mkdirs() }
+        }
+
         onProgress(Progress("读取版本清单"))
+        // 官方清单也进候选：只靠 BMCLAPI 时它一抽风就整次「下载失败」
         val manifestText = fetchText(MANIFEST_URLS.first())
         val entry = VersionManifest.find(VersionManifest.parse(manifestText), versionId)
             ?: error("清单里没有版本 $versionId")
@@ -104,7 +131,7 @@ object GameInstaller {
                         val target = File(root, f.relativePath)
                         if (!isUpToDate(target, f.sha1)) {
                             target.parentFile?.mkdirs()
-                            fetchTo(target, f.url)
+                            fetchTo(target, f.url, f.size ?: -1L)
                             if (f.sha1 != null && !sha1(target).equals(f.sha1, true)) {
                                 target.delete()
                                 error("校验失败：${f.relativePath}")
@@ -157,7 +184,7 @@ object GameInstaller {
      * an Intent, so we reassemble it from the version id. Only local json and downloaded
      * libraries are read; no request is made.
      */
-    fun assemble(context: Context, versionId: String): Installed {
+    fun assemble(context: Context, versionId: String, account: Account? = null): Installed {
         val root = File(context.filesDir, "game")
         val versionJson = File(root, "versions/$versionId/$versionId.json")
         require(versionJson.isFile) {
@@ -187,9 +214,42 @@ object GameInstaller {
             assetsIndex = assetsName,
             versionName = versionId,
         )
-        val launchPlan = ClasspathBuilder.build(
+        val plan1 = ClasspathBuilder.build(
             runtimeMeta, File(root, "libraries").absolutePath, clientJar, placeholders, lwjgl.jars,
         )
+        // 玩家名字、UUID、令牌：登录页选了谁就以谁的身份进游戏；没登录时保留原版默认（PCLA / 全零）
+        val launchPlan = account?.let { LaunchAuth.apply(plan1, it) } ?: plan1
+
+        // 启动前体检：classpath 里的 jar 与三处 natives 目录真的存在吗？
+        // 这一步在真机上比什么都值钱——「文件少一个」会表现成建窗时莫名其妙的 UnsatisfiedLinkError。
+        val missing = plan1.classpath.split(":")
+            .filter { it.endsWith(".jar") && !File(it).isFile }
+        val nativeDir = File(root, "natives")
+        val nativeFiles = listOf(nativeDir, File(root, AndroidRuntime.BUNDLE_DIR + "/natives"),
+            File(context.applicationInfo.nativeLibraryDir))
+            .flatMap { d -> d.listFiles()?.map { it.name } ?: emptyList() }
+        val checks = Preflight.run(
+            plan = launchPlan,
+            jarNames = missing,
+            nativePaths = listOf(
+                nativeDir.absolutePath,
+                File(root, AndroidRuntime.BUNDLE_DIR + "/natives").absolutePath,
+                context.applicationInfo.nativeLibraryDir,
+            ),
+            nativeFiles = nativeFiles,
+            expectedMajor = meta.javaMajor ?: JavaPolicy.requiredMajor(versionId),
+            libraryPath = listOf(
+                nativeDir.absolutePath,
+                File(root, AndroidRuntime.BUNDLE_DIR + "/natives").absolutePath,
+                context.applicationInfo.nativeLibraryDir,
+            ).joinToString(":"),
+        )
+        checks.filter { !it.ok }.forEach {
+            LaunchLog.append(context, "体检 ✗ ${it.name} —— ${it.detail}")
+        }
+        if (missing.isNotEmpty()) {
+            error("classpath 里有 ${missing.size} 个 jar 不存在（第一个：${File(missing.first()).name}），先到「版本」页重新下载")
+        }
         val major = meta.javaMajor ?: JavaPolicy.requiredMajor(versionId)
         return Installed(versionId, root, launchPlan, major)
     }
@@ -200,7 +260,10 @@ object GameInstaller {
         // otherwise a same-named liblwjgl.so resolves to the x86 one (wrong ELF class)
         File(root, AndroidRuntime.BUNDLE_DIR + "/natives").absolutePath,
         File(root, "natives").absolutePath,
-        context.applicationInfo.nativeLibraryDir,
+        // 同进程跑 JVM 时，nativeLibraryDir 里的 libfcl/libpojavexec 已经由 System.loadLibrary 载进
+        // 全局符号表；但 dlopen 按 soname 找 libpojavexec_awt.so 时需要它真的在这个目录下。
+        // 兜底再加一遍 App 私有目录（有的 ROM 会把 nativeLibraryDir 放在 /data/app 只读挂载上）。
+        File(context.applicationInfo.nativeLibraryDir).absolutePath,
     ).joinToString(":")
 
     /** Unpack the JRE and start the process; logs stream line by line. Caller must waitFor it. */
@@ -242,35 +305,79 @@ object GameInstaller {
 
     // ---- network and files ----
 
-    private fun fetchText(url: String): String = URL(url).openConnection().let { conn ->
-        (conn as HttpURLConnection).apply {
-            connectTimeout = 20000
-            readTimeout = 30000
-            instanceFollowRedirects = true
-            setRequestProperty("User-Agent", "PCLA/0.5")
-        }
-        conn.inputStream.bufferedReader().use { it.readText() }
-    }
+    private fun ua(): String = "PCLA/${BuildConfig.VERSION_NAME}"
 
-    private fun fetchTo(target: File, url: String, attempts: Int = 3) {
+    /** 小文件（清单 / 版本 json / 资源索引）不区分镜像，失败换下一个。 */
+    private fun fetchText(url: String): String {
         var last: Exception? = null
-        repeat(attempts) { i ->
-            try {
-                val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 20000
-                    readTimeout = 60000
-                    instanceFollowRedirects = true
-                    setRequestProperty("User-Agent", "PCLA/0.5")
+        for (u in mirrors(url)) {
+            repeat(2) { i ->
+                try {
+                    val conn = (URL(u).openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 15000
+                        readTimeout = 30000
+                        instanceFollowRedirects = true
+                        setRequestProperty("User-Agent", ua())
+                    }
+                    if (conn.responseCode !in 200..299) {
+                        val code = conn.responseCode
+                        conn.disconnect()
+                        throw IOException("HTTP $code")
+                    }
+                    return conn.inputStream.bufferedReader().use { it.readText() }
+                } catch (e: Exception) {
+                    last = e
+                    if (i == 0) Thread.sleep(400L)
                 }
-                if (conn.responseCode !in 200..299) error("HTTP ${conn.responseCode}")
-                conn.inputStream.use { input -> target.outputStream().use { input.copyTo(it) } }
-                return
-            } catch (e: Exception) {
-                last = e
-                Thread.sleep(800L * (i + 1))
             }
         }
-        throw last ?: IllegalStateException("下载失败 $url")
+        throw IOException("拉不到 $url：${last?.message ?: "网络不通"}", last)
+    }
+
+    /**
+     * 逐个镜像下载到 [target]。
+     *
+     * 与之前的关键区别：先写 .part，下载失败或大小不对就删掉重来，绝不留半截文件。
+     * 半截文件会让下次启动时 sha1 哨兵误判成「文件已损坏」，最后报成校验失败。
+     */
+    private fun fetchTo(target: File, url: String, expectedSize: Long = -1L) {
+        val tmp = File(target.parentFile, target.name + ".part")
+        val errors = ArrayList<String>()
+        for (u in mirrors(url)) {
+            repeat(3) { i ->
+                try {
+                    tmp.delete()
+                    val conn = (URL(u).openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 15000
+                        readTimeout = 60000
+                        instanceFollowRedirects = true
+                        setRequestProperty("User-Agent", ua())
+                    }
+                    val code = conn.responseCode
+                    if (code !in 200..299) {
+                        conn.disconnect()
+                        throw IOException("HTTP $code")
+                    }
+                    conn.inputStream.use { input -> tmp.outputStream().use { input.copyTo(it) } }
+                    if (expectedSize > 0 && tmp.length() != expectedSize) {
+                        throw IOException("大小不对：期望 $expectedSize，实际 ${tmp.length()}")
+                    }
+                    // 只有完整下完的临时文件才改名，原子替换
+                    if (target.exists()) target.delete()
+                    if (!tmp.renameTo(target)) {
+                        tmp.copyTo(target, overwrite = true)
+                        tmp.delete()
+                    }
+                    return
+                } catch (e: Exception) {
+                    tmp.delete()
+                    val label = if (u.contains("bmclapi")) "BMCLAPI" else "官方源"
+                    if (errors.size < 6) errors += "$label: ${e.message ?: e.javaClass.simpleName}"
+                    if (i < 2) Thread.sleep(600L * (i + 1))
+                }
+            }
+        }
+        throw IOException("下载失败 ${File(url).name}（${errors.distinct().joinToString("；")}）")
     }
 
     private fun writeText(file: File, text: String) {
